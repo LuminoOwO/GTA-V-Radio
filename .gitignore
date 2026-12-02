@@ -1,0 +1,5 @@
+/target
+/library
+settings.json
+*.wav
+*.part
