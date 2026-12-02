@@ -121,7 +121,8 @@ gta-radio --help
 
 | URL | |
 |---|---|
-| `/` | plain HTML page: all stations, what's on, every stream link |
+| `/` | tiny web player: pick a quality once, switch stations with one click (works on phones) |
+| `/stations` | plain HTML page: all stations, what's on, every stream link |
 | `/stream/<station>/<format>` | the stream, e.g. `/stream/radio-los-santos/flac` |
 | `/playlist/<format>.m3u` | all stations as one playlist – open it in VLC/mpv and skip between stations like the radio wheel |
 | `/status.json` | now playing on every station |
@@ -228,7 +229,7 @@ Everything can be set by environment variable (handy for containers) or option; 
   The engine runs at the sample rate most of your audio already has, so nothing is resampled
   unless it has to be (FLAC streams are bit-exact to the mix).
 - `decode.rs` – decoding (symphonia), seeking, channel mapping, a windowed-sinc resampler.
-- `stream.rs` – the HTTP server and the encoders.
+- `stream.rs` – the HTTP server and the encoders; `player.html` is the web player.
 - `gui.rs` – the window (egui).
 
 Known limits: the game knows exactly where each song's vocals start; the export doesn't contain

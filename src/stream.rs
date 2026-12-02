@@ -1,6 +1,7 @@
 //! LAN streaming: a small HTTP server that serves every station in several formats.
 //!
-//!   /                         plain HTML page with all stations and stream links
+//!   /                         tiny web player (quality + station buttons)
+//!   /stations                 plain HTML page with all stations and stream links
 //!   /status.json              what's on every station right now
 //!   /playlist/<format>.m3u    all stations as one playlist (switch stations in your player)
 //!   /stream/<station>/<format>
@@ -473,8 +474,27 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
     let lib = &radio.lib;
 
     match segs.as_slice() {
-        [] => {
-            let mut h = String::from("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>GTA V Radio</title></head><body>\n<h1>GTA V Radio</h1>\n");
+        [] | ["index.html"] => {
+            // Tiny player: pick a quality once, switch stations on the fly.
+            let opts: String = formats()
+                .iter()
+                .map(|f| {
+                    let sel = if f.id == "mp3-192" { " selected" } else { "" };
+                    format!("<option value=\"{}\"{sel}>{}</option>", f.id, esc(f.label))
+                })
+                .collect();
+            let buttons: String = lib
+                .stations
+                .iter()
+                .map(|st| format!("<button data-slug=\"{}\">{}</button>\n", st.slug, esc(&st.name)))
+                .collect();
+            let page = include_str!("player.html")
+                .replace("{{FORMAT_OPTIONS}}", &opts)
+                .replace("{{STATION_BUTTONS}}", &buttons);
+            respond(&sock, "200 OK", "text/html; charset=utf-8", page.as_bytes(), head)
+        }
+        ["stations"] => {
+            let mut h = String::from("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>GTA V Radio</title></head><body>\n<h1>GTA V Radio</h1>\n<p><a href=\"/\">player</a></p>\n");
             h += &format!("<p>{} stations. Playlists (open in VLC/mpv to switch stations): ", lib.stations.len());
             for f in ["flac", "mp3-192", "opus-128"] {
                 if find_format(f).is_some() {

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>GTA V Radio</title></head><body>
+<h1>GTA V Radio</h1>
+<p>
+<label>Quality: <select id="fmt">{{FORMAT_OPTIONS}}</select></label>
+<button id="stop">Stop</button>
+<a href="/stations">all stations &amp; stream links</a>
+</p>
+<p><b id="station">Off</b><br><span id="now"></span></p>
+<audio id="player" controls preload="none"></audio>
+<p>{{STATION_BUTTONS}}</p>
+<script>
+var audio = document.getElementById("player"), fmt = document.getElementById("fmt");
+var cur = null, names = {};
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+var saved = store("fmt");
+if (saved && fmt.querySelector('option[value="' + saved + '"]')) fmt.value = saved;
+document.querySelectorAll("button[data-slug]").forEach(function (b) {
+  names[b.dataset.slug] = b.textContent;
+  b.onclick = function () { tune(b.dataset.slug); };
+});
+function tune(slug) {
+  cur = slug;
+  document.title = names[slug] + " - GTA V Radio";
+  document.getElementById("station").textContent = names[slug];
+  audio.src = "/stream/" + slug + "/" + fmt.value;
+  audio.play();
+  status();
+}
+fmt.onchange = function () { store("fmt", fmt.value); if (cur) tune(cur); };
+document.getElementById("stop").onclick = function () {
+  cur = null; audio.pause(); audio.removeAttribute("src"); audio.load();
+  document.getElementById("station").textContent = "Off";
+  document.getElementById("now").textContent = "";
+  document.title = "GTA V Radio";
+};
+function status() {
+  if (!cur) return;
+  fetch("/status.json").then(function (r) { return r.json(); }).then(function (all) {
+    all.forEach(function (s) { if (s.slug === cur) document.getElementById("now").textContent = s.kind + " " + s.now; });
+  }).catch(function () {});
+}
+setInterval(status, 5000);
+</script>
+</body></html>
