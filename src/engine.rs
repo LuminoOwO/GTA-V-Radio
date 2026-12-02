@@ -424,6 +424,7 @@ struct HubInner {
 pub struct Hub {
     inner: Mutex<HubInner>,
     backlog_blocks: usize,
+    queue_blocks: usize,
 }
 
 impl Hub {
@@ -431,11 +432,14 @@ impl Hub {
         Hub {
             inner: Mutex::new(HubInner { subs: vec![], backlog: VecDeque::new() }),
             backlog_blocks: ((LEAD + 0.5) * rate as f64 / BLOCK as f64) as usize,
+            // Each listener may fall up to ~45 s behind (phone screen off, network switch,
+            // VPN re-route) before audio is skipped for it. ~16 MB per listener at most.
+            queue_blocks: (45.0 * rate as f64 / BLOCK as f64) as usize,
         }
     }
 
     fn subscribe(&self) -> Receiver<Block> {
-        let (tx, rx) = bounded(512);
+        let (tx, rx) = bounded(self.queue_blocks);
         let mut g = self.inner.lock().unwrap();
         for b in &g.backlog {
             let _ = tx.try_send(b.clone());
@@ -450,8 +454,9 @@ impl Hub {
         while g.backlog.len() > self.backlog_blocks {
             g.backlog.pop_front();
         }
-        // Drop listeners that went away or stopped reading (~10 s behind).
-        g.subs.retain(|s| !matches!(s.try_send(b.clone()), Err(TrySendError::Disconnected(_)) | Err(TrySendError::Full(_))));
+        // Forget listeners that went away. A listener that is just slow (queue full) stays
+        // connected and simply misses this block - the stream jumps ahead instead of dying.
+        g.subs.retain(|s| !matches!(s.try_send(b.clone()), Err(TrySendError::Disconnected(_))));
     }
 
     fn count(&self) -> usize {

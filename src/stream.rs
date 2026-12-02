@@ -661,11 +661,29 @@ pub fn log(msg: impl AsRef<str>) {
 struct ListenerGuard<'a> {
     count: &'a std::sync::atomic::AtomicUsize,
     who: String,
+    start: std::time::Instant,
+    bytes: u64,
+    reason: String,
 }
 impl Drop for ListenerGuard<'_> {
     fn drop(&mut self) {
         let left = self.count.fetch_sub(1, Ordering::Relaxed) - 1;
-        log(format!("- {}  ({left} left on station)", self.who));
+        log(format!(
+            "- {}  after {}, {:.1} MB, {}  ({left} left on station)",
+            self.who,
+            fmt_time(self.start.elapsed().as_secs_f64()),
+            self.bytes as f64 / 1e6,
+            self.reason
+        ));
+    }
+}
+
+fn why(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        BrokenPipe | ConnectionReset | ConnectionAborted => "closed by the player".into(),
+        TimedOut | WouldBlock => "player stopped receiving for 60 s".into(),
+        _ => format!("network error: {e}"),
     }
 }
 
@@ -700,7 +718,7 @@ fn stream_station(
     if head {
         return Ok(());
     }
-    sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
+    sock.set_write_timeout(Some(Duration::from_secs(60))).ok();
 
     let rate = radio.rate();
     let mut enc = make_encoder(&f, rate, &st.name).map_err(std::io::Error::other)?;
@@ -708,7 +726,13 @@ fn stream_station(
     let who = format!("{peer} {} [{}]", st.name, f.id);
     let now = radio.listeners[idx].fetch_add(1, Ordering::Relaxed) + 1;
     log(format!("+ {who}  ({now} on station)"));
-    let _guard = ListenerGuard { count: &radio.listeners[idx], who };
+    let mut guard = ListenerGuard {
+        count: &radio.listeners[idx],
+        who,
+        start: std::time::Instant::now(),
+        bytes: 0,
+        reason: "closed by the player".into(),
+    };
     let rx = radio.listen(idx);
     let name = st.name.clone();
     let r2 = radio.clone();
@@ -732,7 +756,11 @@ fn stream_station(
         }
         enc.encode(&s, &mut out).map_err(std::io::Error::other)?;
     }
-    w.write(&out)?;
+    if let Err(e) = w.write(&out) {
+        guard.reason = why(&e);
+        return Err(e);
+    }
+    guard.bytes += out.len() as u64;
     // Send in batches (>= 8 KB or every 0.5 s) instead of one small packet per 21 ms block:
     // per-packet TCP/IP (+ VPN) headers would otherwise add ~40 kbit/s to every stream.
     const BATCH: usize = 8192;
@@ -740,23 +768,35 @@ fn stream_station(
     let mut last = std::time::Instant::now();
     loop {
         if stop.load(Ordering::SeqCst) {
+            guard.reason = "server stopping".into();
             break;
         }
         let block: Block = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(b) => b,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if !pending.is_empty() && last.elapsed() > Duration::from_millis(500) {
-                    w.write(&pending)?;
+                    if let Err(e) = w.write(&pending) {
+                        guard.reason = why(&e);
+                        return Err(e);
+                    }
+                    guard.bytes += pending.len() as u64;
                     pending.clear();
                     last = std::time::Instant::now();
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(_) => {
+                guard.reason = "station stopped".into();
+                break;
+            }
         };
         enc.encode(&block, &mut pending).map_err(std::io::Error::other)?;
         if pending.len() >= BATCH || (!pending.is_empty() && last.elapsed() > Duration::from_millis(500)) {
-            w.write(&pending)?;
+            if let Err(e) = w.write(&pending) {
+                guard.reason = why(&e);
+                return Err(e);
+            }
+            guard.bytes += pending.len() as u64;
             pending.clear();
             last = std::time::Instant::now();
         }

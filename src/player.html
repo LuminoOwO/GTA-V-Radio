@@ -7,7 +7,7 @@
 <button id="stop">Stop</button>
 <a href="/stations">all stations &amp; stream links</a>
 </p>
-<p><b id="station">Off</b><br><span id="now"></span></p>
+<p><b id="station">Off</b> <span id="conn"></span><br><span id="now"></span></p>
 <audio id="player" controls preload="none"></audio>
 <p>{{STATION_BUTTONS}}</p>
 <script>
@@ -24,12 +24,38 @@ function tune(slug) {
   cur = slug;
   document.title = names[slug] + " - GTA V Radio";
   document.getElementById("station").textContent = names[slug];
-  var ext = fmt.options[fmt.selectedIndex].dataset.ext;
-  audio.src = "/stream/" + slug + "/" + fmt.value + "/" + encodeURIComponent(names[slug]) + "." + ext;
-  audio.play();
+  connect();
   meta("");
   status();
 }
+function connect() {
+  var ext = fmt.options[fmt.selectedIndex].dataset.ext;
+  audio.src = "/stream/" + cur + "/" + fmt.value + "/" + encodeURIComponent(names[cur]) + "." + ext;
+  lastT = -1; stuck = 0;
+  audio.play().catch(function () {});
+}
+// Reconnect automatically when the stream breaks (screen off, network switch, VPN re-route,
+// server restart). Pausing in the player is respected.
+var lastT = -1, stuck = 0, retry = 0, userPaused = false, timer = null;
+function setConn(msg) { document.getElementById("conn").textContent = msg; }
+function reconnect(why) {
+  if (!cur || userPaused || timer) return;
+  var wait = Math.min(15, Math.pow(2, retry++));
+  setConn("(" + why + " - reconnecting in " + wait + " s)");
+  timer = setTimeout(function () { timer = null; if (cur && !userPaused) connect(); }, wait * 1000);
+}
+audio.addEventListener("playing", function () { retry = 0; setConn(""); });
+audio.addEventListener("error", function () { reconnect("connection lost"); });
+audio.addEventListener("ended", function () { reconnect("stream ended"); });
+// A broken stream also fires "pause", but with ended=true - only a real pause counts as the user's.
+audio.addEventListener("pause", function () { if (!timer && !audio.ended && !audio.error) userPaused = true; });
+audio.addEventListener("play", function () { userPaused = false; });
+setInterval(function () {            // watchdog: "playing" but time doesn't move
+  if (!cur || audio.paused || userPaused || timer) { stuck = 0; return; }
+  if (audio.currentTime === lastT) { if (++stuck >= 4) { stuck = 0; reconnect("stalled"); } }
+  else { stuck = 0; lastT = audio.currentTime; }
+}, 3000);
+window.addEventListener("online", function () { if (cur && !userPaused) { retry = 0; connect(); } });
 // Lock screen / notification: station name + what's on; next/previous switch stations.
 function meta(now) {
   if (!("mediaSession" in navigator) || !cur) return;
@@ -47,7 +73,7 @@ if ("mediaSession" in navigator) {
 }
 fmt.onchange = function () { store("fmt", fmt.value); if (cur) tune(cur); };
 document.getElementById("stop").onclick = function () {
-  cur = null; audio.pause(); audio.removeAttribute("src"); audio.load();
+  cur = null; userPaused = false; if (timer) { clearTimeout(timer); timer = null; } setConn(""); audio.pause(); audio.removeAttribute("src"); audio.load();
   document.getElementById("station").textContent = "Off";
   document.getElementById("now").textContent = "";
   document.title = "GTA V Radio";
