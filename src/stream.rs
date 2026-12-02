@@ -55,12 +55,12 @@ pub const ALL_FORMATS: &[Format] = &[
     Format { id: "mp3-96", label: "MP3 96 kbps", mime: "audio/mpeg", codec: Codec::Mp3(96) },
     Format { id: "mp3-64", label: "MP3 64 kbps", mime: "audio/mpeg", codec: Codec::Mp3(64) },
     Format { id: "mp3-32", label: "MP3 32 kbps", mime: "audio/mpeg", codec: Codec::Mp3(32) },
-    ff("opus-256", "Opus 256 kbps", "audio/ogg", "libopus", &["-b:a", "256k"], "ogg", true),
-    ff("opus-160", "Opus 160 kbps", "audio/ogg", "libopus", &["-b:a", "160k"], "ogg", true),
-    ff("opus-128", "Opus 128 kbps", "audio/ogg", "libopus", &["-b:a", "128k"], "ogg", true),
-    ff("opus-96", "Opus 96 kbps", "audio/ogg", "libopus", &["-b:a", "96k"], "ogg", true),
-    ff("opus-64", "Opus 64 kbps", "audio/ogg", "libopus", &["-b:a", "64k"], "ogg", true),
-    ff("opus-32", "Opus 32 kbps", "audio/ogg", "libopus", &["-b:a", "32k"], "ogg", true),
+    ff("opus-256", "Opus 256 kbps", "audio/ogg", "libopus", &["-b:a", "256k", "-vbr", "constrained"], "ogg", true),
+    ff("opus-160", "Opus 160 kbps", "audio/ogg", "libopus", &["-b:a", "160k", "-vbr", "constrained"], "ogg", true),
+    ff("opus-128", "Opus 128 kbps", "audio/ogg", "libopus", &["-b:a", "128k", "-vbr", "constrained"], "ogg", true),
+    ff("opus-96", "Opus 96 kbps", "audio/ogg", "libopus", &["-b:a", "96k", "-vbr", "constrained"], "ogg", true),
+    ff("opus-64", "Opus 64 kbps", "audio/ogg", "libopus", &["-b:a", "64k", "-vbr", "constrained"], "ogg", true),
+    ff("opus-32", "Opus 32 kbps", "audio/ogg", "libopus", &["-b:a", "32k", "-vbr", "constrained"], "ogg", true),
     ff("vorbis-q8", "Ogg Vorbis q8 (~256 kbps)", "audio/ogg", "libvorbis", &["-q:a", "8"], "ogg", false),
     ff("vorbis-q6", "Ogg Vorbis q6 (~192 kbps)", "audio/ogg", "libvorbis", &["-q:a", "6"], "ogg", false),
     ff("vorbis-q4", "Ogg Vorbis q4 (~128 kbps)", "audio/ogg", "libvorbis", &["-q:a", "4"], "ogg", false),
@@ -593,7 +593,6 @@ fn stream_station(
     if head {
         return Ok(());
     }
-    sock.set_nodelay(true).ok();
     sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
 
     let rate = radio.rate();
@@ -627,19 +626,32 @@ fn stream_station(
         enc.encode(&s, &mut out).map_err(std::io::Error::other)?;
     }
     w.write(&out)?;
+    // Send in batches (>= 8 KB or every 0.5 s) instead of one small packet per 21 ms block:
+    // per-packet TCP/IP (+ VPN) headers would otherwise add ~40 kbit/s to every stream.
+    const BATCH: usize = 8192;
+    let mut pending: Vec<u8> = Vec::with_capacity(BATCH * 2);
+    let mut last = std::time::Instant::now();
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let block: Block = match rx.recv_timeout(Duration::from_secs(2)) {
+        let block: Block = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(b) => b,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if !pending.is_empty() && last.elapsed() > Duration::from_millis(500) {
+                    w.write(&pending)?;
+                    pending.clear();
+                    last = std::time::Instant::now();
+                }
+                continue;
+            }
             Err(_) => break,
         };
-        out.clear();
-        enc.encode(&block, &mut out).map_err(std::io::Error::other)?;
-        if !out.is_empty() {
-            w.write(&out)?;
+        enc.encode(&block, &mut pending).map_err(std::io::Error::other)?;
+        if pending.len() >= BATCH || (!pending.is_empty() && last.elapsed() > Duration::from_millis(500)) {
+            w.write(&pending)?;
+            pending.clear();
+            last = std::time::Instant::now();
         }
     }
     Ok(())
