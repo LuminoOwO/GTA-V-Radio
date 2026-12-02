@@ -3,7 +3,7 @@
 use crate::engine::Radio;
 use crate::library::{self, Library, Progress};
 use crate::stream::{self, Server};
-use crate::{library_dir, Settings};
+use crate::{index_path, Settings};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -61,10 +61,11 @@ impl Gui {
         if self.loading.is_some() {
             return;
         }
-        let dir = library_dir(&self.data);
+        let dir = self.s.library_dir(&self.data);
+        let idx = index_path(&self.data);
         let st = self.load_status.clone();
         *st.lock().unwrap() = "Loading library...".into();
-        self.loading = Some(std::thread::spawn(move || Library::load(&dir, |m| *st.lock().unwrap() = m)));
+        self.loading = Some(std::thread::spawn(move || Library::load(&dir, &idx, |m| *st.lock().unwrap() = m)));
     }
 
     fn start_server(&mut self) {
@@ -155,7 +156,7 @@ impl eframe::App for Gui {
                     .clicked()
                 {
                     let src = PathBuf::from(self.s.source_dir.trim());
-                    let dst = library_dir(&self.data);
+                    let dst = self.s.library_dir(&self.data);
                     let prog = Arc::new(Progress::default());
                     prog.running.store(true, Ordering::Relaxed);
                     let p2 = prog.clone();
@@ -164,7 +165,7 @@ impl eframe::App for Gui {
                     self.import = Some((prog, std::thread::spawn(move || library::import(&src, &dst, &p2))));
                 }
             });
-            ui.label(format!("Library: {}", library_dir(&self.data).display()));
+            ui.label(format!("Library: {}", self.s.library_dir(&self.data).display()));
             if let Some((p, _)) = &self.import {
                 ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
                 ui.horizontal(|ui| {

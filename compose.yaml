@@ -1,0 +1,27 @@
+# docker compose up -d --build
+#
+# Point the first volume at your exported sounds (the 'sfx' folder, or a library/
+# folder created with --import). It is mounted read-only; the index and settings
+# go to ./data.
+
+services:
+  gta-radio:
+    build: .
+    image: gta-radio
+    container_name: gta-radio
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      GTA_RADIO_ADS: "1"          # 0 = no ad/news breaks
+      GTA_RADIO_PAIRS: "stereo"   # or "mix" (WorldWide FM / FlyLo FM parts)
+      TZ: "Europe/Berlin"         # time-of-day DJ lines follow this clock
+    volumes:
+      - /path/to/GTAV_audio_flac/sfx:/library:ro
+      - ./data:/data
+    # If ./data is owned by another user than uid 1000, set it here:
+    # user: "1000:1000"
+    #
+    # To have the web page show your server's LAN address instead of the
+    # container's, use host networking (and drop "ports:"):
+    # network_mode: host

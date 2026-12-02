@@ -113,6 +113,7 @@ gta-radio --list                           # what was found
 gta-radio --schedule "blue ark"            # what's coming up on a station
 gta-radio --render 600 --station 3 --out drive.wav
 gta-radio --no-ads | --ads                 # turn ad/news breaks off/on (remembered)
+gta-radio --library /path/to/export/sfx    # use the export directly instead of importing
 gta-radio --help
 ```
 
@@ -124,6 +125,7 @@ gta-radio --help
 | `/stream/<station>/<format>` | the stream, e.g. `/stream/radio-los-santos/flac` |
 | `/playlist/<format>.m3u` | all stations as one playlist – open it in VLC/mpv and skip between stations like the radio wheel |
 | `/status.json` | now playing on every station |
+| `/health` | `ok` (for health checks) |
 
 Formats:
 
@@ -147,9 +149,80 @@ Add `?nostatic` to a stream URL to skip the tuning static.
   two files. By default they're joined as left + right channel; if that sounds wrong
   (one side missing, things doubled), switch to `mix`, which layers them instead.
 
-## 4. How it works
+## 4. Running it on a server
 
-- `library.rs` – import (copy) and indexing; durations cached in `library/index.json`.
+The server needs no window and no display. Build it without the GUI
+(`cargo build --release --no-default-features`, a ~3 MB binary that only needs libc), or use
+the container. Either way the sounds don't have to be copied: point the server at your
+exported `sfx` folder (or at a `library/` folder made with `--import`); it only reads from it.
+
+### Docker / Podman
+
+```bash
+git clone https://github.com/LuminoOwO/gta-v-radio && cd gta-v-radio
+# edit compose.yaml: set the path to your exported sfx folder
+docker compose up -d --build
+docker compose logs -f
+```
+
+Or without compose:
+
+```bash
+docker build -t gta-radio .
+docker run -d --name gta-radio --restart unless-stopped -p 8000:8000 \
+  -v /path/to/GTAV_audio_flac/sfx:/library:ro \
+  -v gta-radio-data:/data \
+  -e GTA_RADIO_ADS=1 -e TZ=Europe/Berlin \
+  gta-radio
+```
+
+A prebuilt image (amd64 + arm64, e.g. for a Raspberry Pi) is published by the GitHub
+workflow: `ghcr.io/luminoowo/gta-v-radio:latest`. It contains only the program.
+
+| Path in the container | |
+|---|---|
+| `/library` | your exported sounds, mounted read-only |
+| `/data` | `index.json` (durations cache) and optional `settings.json` |
+
+Build without ffmpeg for a much smaller image (FLAC, WAV and MP3 only):
+`docker build --build-arg WITH_FFMPEG=0 -t gta-radio .`
+
+The container has a health check (`gta-radio --healthcheck` → `GET /health`), stops cleanly on
+`docker stop`, and logs listeners connecting/leaving. Set `TZ` so the morning/evening DJ lines
+match your clock. With the default port mapping, the web page lists the container's internal
+address; use the address of your server instead (or `network_mode: host`).
+
+### systemd (no container)
+
+```bash
+cargo build --release --no-default-features
+sudo install -Dm755 target/release/gta-radio /opt/gta-radio/gta-radio
+sudo cp contrib/gta-radio.service /etc/systemd/system/
+sudo systemctl edit gta-radio        # override GTA_RADIO_LIBRARY=/your/sfx/folder etc.
+sudo systemctl enable --now gta-radio
+journalctl -fu gta-radio
+```
+
+The unit runs as a throwaway user that can only write to `/var/lib/gta-radio`.
+
+### Configuration
+
+Everything can be set by environment variable (handy for containers) or option; options win:
+
+| Variable | Option | Default | |
+|---|---|---|---|
+| `GTA_RADIO_LIBRARY` | `--library <dir>` | `<data>/library` | exported `sfx` folder or imported library |
+| `GTA_RADIO_DATA` | `--data <dir>` | next to the program | `index.json`, `settings.json` |
+| `GTA_RADIO_PORT` | `--port <n>` | `8000` | |
+| `GTA_RADIO_BIND` | `--bind <addr>` | `0.0.0.0` | |
+| `GTA_RADIO_ADS` | `--ads` / `--no-ads` | on | ad and news breaks |
+| `GTA_RADIO_PAIRS` | `--pairs stereo\|mix` | `stereo` | WorldWide FM / FlyLo FM parts |
+
+`--no-save` keeps options from being written to `settings.json` (the container uses it).
+
+## 5. How it works
+
+- `library.rs` – import (copy) and indexing; durations cached in `index.json` in the data folder.
 - `engine.rs` – one endless, real-time timeline per station; a mixer with fades and ducking;
   a renderer per station that only runs while someone listens, broadcasting to all listeners.
   The engine runs at the sample rate most of your audio already has, so nothing is resampled

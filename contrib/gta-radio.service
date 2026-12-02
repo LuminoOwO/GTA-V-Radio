@@ -1,0 +1,35 @@
+# systemd service for running GTA V Radio without containers.
+#
+#   sudo install -Dm755 gta-radio /opt/gta-radio/gta-radio
+#   sudo cp contrib/gta-radio.service /etc/systemd/system/
+#   sudo systemctl edit gta-radio      # set GTA_RADIO_LIBRARY etc. (see below)
+#   sudo systemctl enable --now gta-radio
+#   journalctl -fu gta-radio
+#
+# Build the binary without the window for a server:
+#   cargo build --release --no-default-features
+
+[Unit]
+Description=GTA V Radio stream server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/opt/gta-radio/gta-radio --headless --no-save
+Environment=GTA_RADIO_DATA=/var/lib/gta-radio
+Environment=GTA_RADIO_LIBRARY=/srv/gta-radio/sfx
+Environment=GTA_RADIO_PORT=8000
+Environment=GTA_RADIO_ADS=1
+Restart=on-failure
+RestartSec=5
+
+# Runs as a throwaway user with no write access except its state directory.
+DynamicUser=yes
+StateDirectory=gta-radio
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

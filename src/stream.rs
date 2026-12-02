@@ -505,6 +505,7 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
             h += "</ul>\n</body></html>\n";
             respond(&sock, "200 OK", "text/html; charset=utf-8", h.as_bytes(), head)
         }
+        ["health"] => respond(&sock, "200 OK", "text/plain", b"ok\n", head),
         ["status.json"] => {
             let mut j = String::from("[");
             for (i, st) in lib.stations.iter().enumerate() {
@@ -548,10 +549,18 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
     }
 }
 
-struct ListenerGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+pub fn log(msg: impl AsRef<str>) {
+    println!("{}  {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg.as_ref());
+}
+
+struct ListenerGuard<'a> {
+    count: &'a std::sync::atomic::AtomicUsize,
+    who: String,
+}
 impl Drop for ListenerGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let left = self.count.fetch_sub(1, Ordering::Relaxed) - 1;
+        log(format!("- {}  ({left} left on station)", self.who));
     }
 }
 
@@ -589,8 +598,11 @@ fn stream_station(
 
     let rate = radio.rate();
     let mut enc = make_encoder(&f, rate).map_err(std::io::Error::other)?;
-    radio.listeners[idx].fetch_add(1, Ordering::Relaxed);
-    let _guard = ListenerGuard(&radio.listeners[idx]);
+    let peer = sock.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
+    let who = format!("{peer} {} [{}]", st.name, f.id);
+    let now = radio.listeners[idx].fetch_add(1, Ordering::Relaxed) + 1;
+    log(format!("+ {who}  ({now} on station)"));
+    let _guard = ListenerGuard { count: &radio.listeners[idx], who };
     let rx = radio.listen(idx);
     let name = st.name.clone();
     let r2 = radio.clone();

@@ -107,6 +107,7 @@ pub struct Progress {
     pub total_bytes: AtomicU64,
     pub done_bytes: AtomicU64,
     pub files: AtomicUsize,
+    #[allow(dead_code)]
     pub running: AtomicBool,
     pub cancel: AtomicBool,
     pub message: Mutex<String>,
@@ -367,9 +368,17 @@ enum Slot {
 }
 
 impl Library {
-    pub fn load(root: &Path, status: impl Fn(String)) -> Result<Library, String> {
+    /// `index_path` caches durations/rates; it lives in the data folder so the library itself
+    /// can be read-only (e.g. mounted into a container).
+    pub fn load(root: &Path, index_path: &Path, status: impl Fn(String)) -> Result<Library, String> {
         if !root.is_dir() {
             return Err(format!("Library folder {} does not exist yet - import first", root.display()));
+        }
+        if find_sfx(root).as_deref() != Some(root) {
+            if let Some(inner) = find_sfx(root) {
+                // Accept the export root too (folder containing sfx/).
+                return Library::load(&inner, index_path, status);
+            }
         }
         let mut stations: Vec<Station> = Vec::new();
         let mut plan: Vec<(Slot, Vec<PathBuf>, String)> = Vec::new();
@@ -442,7 +451,7 @@ impl Library {
         }
 
         // Probe everything (cached in index.json, keyed by relative path + size + mtime).
-        let idx_path = root.join("index.json");
+        let idx_path = index_path.to_path_buf();
         let mut index: BTreeMap<String, FileInfo> =
             fs::read_to_string(&idx_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let mut all: Vec<PathBuf> = plan.iter().flat_map(|(_, p, _)| p.clone()).collect();
@@ -489,7 +498,9 @@ impl Library {
             for (k, v) in results.into_inner().unwrap() {
                 index.insert(k, v);
             }
-            let _ = fs::write(&idx_path, serde_json::to_string(&index).unwrap_or_default());
+            if let Err(e) = fs::write(&idx_path, serde_json::to_string(&index).unwrap_or_default()) {
+                status(format!("Could not save index {}: {e}", idx_path.display()));
+            }
         }
 
         let mut lib = Library {

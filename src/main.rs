@@ -3,6 +3,7 @@
 
 mod decode;
 mod engine;
+#[cfg(feature = "gui")]
 mod gui;
 mod library;
 mod rng;
@@ -16,6 +17,8 @@ use std::sync::Arc;
 #[serde(default)]
 pub struct Settings {
     pub source_dir: String,
+    /// Where the radio sounds are read from. Empty = `library/` in the data folder.
+    pub library: String,
     pub bind: String,
     pub port: u16,
     pub pairs_stereo: bool,
@@ -28,6 +31,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             source_dir: String::new(),
+            library: String::new(),
             bind: "0.0.0.0".into(),
             port: 8000,
             pairs_stereo: true,
@@ -48,6 +52,17 @@ impl Settings {
     pub fn save(&self, data: &Path) {
         let _ = std::fs::write(data.join("settings.json"), serde_json::to_string_pretty(self).unwrap_or_default());
     }
+    pub fn library_dir(&self, data: &Path) -> PathBuf {
+        if self.library.trim().is_empty() {
+            data.join("library")
+        } else {
+            PathBuf::from(self.library.trim())
+        }
+    }
+}
+
+pub fn index_path(data: &Path) -> PathBuf {
+    data.join("index.json")
 }
 
 /// Portable by default: settings and the copied sounds live next to the executable.
@@ -73,8 +88,8 @@ fn data_dir(arg: Option<String>) -> PathBuf {
     d
 }
 
-pub fn library_dir(data: &Path) -> PathBuf {
-    data.join("library")
+fn truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 const HELP: &str = "\
@@ -82,30 +97,58 @@ GTA V Radio - GTA V-style radio stations from your own exported game audio, stre
 
 Usage: gta-radio [options]
 
-  (no options)          open the window
+  (no options)          open the window (a build without the GUI runs --headless)
   --headless            run the stream server without a window
   --import <folder>     copy the radio sounds from an export (the 'sfx' folder or its parent)
+  --library <folder>    read the sounds from this folder instead of <data>/library
+                        (e.g. your exported sfx folder directly - no copy needed; may be read-only)
   --port <n>            HTTP port (default 8000)
-  --bind <address>      listen address (default 0.0.0.0 = all interfaces on this machine)
-  --no-ads / --ads      turn ad and news breaks off / on (remembered)
+  --bind <address>      listen address (default 0.0.0.0 = all interfaces)
+  --no-ads / --ads      turn ad and news breaks off / on
   --pairs stereo|mix    how 2-file mix parts (WorldWide FM, FlyLo FM) are combined
-  --data <folder>       where settings and the library live (default: next to the program)
+  --data <folder>       where settings.json and index.json live (default: next to the program)
+  --no-save             don't write command-line options back to settings.json
   --list                list stations found in the library and exit
   --schedule <station>  print what's coming up on a station (number or name) and exit
   --render <secs> --station <n> --out <file.wav>   render a station to a WAV file
+  --healthcheck         exit 0 if a server on --port answers (for containers)
   -h, --help            this help
+
+Environment variables (overridden by options): GTA_RADIO_DATA, GTA_RADIO_LIBRARY,
+GTA_RADIO_PORT, GTA_RADIO_BIND, GTA_RADIO_ADS (1/0), GTA_RADIO_PAIRS (stereo/mix).
 ";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let has = |k: &str| args.iter().any(|a| a == k);
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     if has("-h") || has("--help") {
         print!("{HELP}");
         return;
     }
-    let data = data_dir(get("--data"));
+
+    let data = data_dir(get("--data").or_else(|| env("GTA_RADIO_DATA")));
     let mut settings = Settings::load(&data);
+    // environment, then command line
+    if let Some(v) = env("GTA_RADIO_LIBRARY") {
+        settings.library = v;
+    }
+    if let Some(p) = env("GTA_RADIO_PORT").and_then(|p| p.parse().ok()) {
+        settings.port = p;
+    }
+    if let Some(b) = env("GTA_RADIO_BIND") {
+        settings.bind = b;
+    }
+    if let Some(a) = env("GTA_RADIO_ADS") {
+        settings.ads = truthy(&a);
+    }
+    if let Some(m) = env("GTA_RADIO_PAIRS") {
+        settings.pairs_stereo = m.trim() != "mix";
+    }
+    if let Some(l) = get("--library") {
+        settings.library = l;
+    }
     if let Some(p) = get("--port").and_then(|p| p.parse().ok()) {
         settings.port = p;
     }
@@ -121,7 +164,12 @@ fn main() {
     if let Some(m) = get("--pairs") {
         settings.pairs_stereo = m != "mix";
     }
-    let libdir = library_dir(&data);
+
+    if has("--healthcheck") {
+        std::process::exit(healthcheck(&settings));
+    }
+
+    let libdir = settings.library_dir(&data);
 
     if let Some(src) = get("--import") {
         let prog = library::Progress::default();
@@ -150,21 +198,27 @@ fn main() {
             }
         }
     }
-    settings.save(&data);
+    if !has("--no-save") {
+        settings.save(&data);
+    }
 
-    let needs_lib = has("--headless") || has("--list") || get("--schedule").is_some() || get("--render").is_some();
-    if !needs_lib {
+    let mode_flag = has("--headless") || has("--list") || get("--schedule").is_some() || get("--render").is_some();
+    if !mode_flag {
         if has("--import") {
             return;
         }
-        gui::run(data, settings);
-        return;
+        #[cfg(feature = "gui")]
+        {
+            gui::run(data, settings);
+            return;
+        }
     }
 
-    let lib = match library::Library::load(&libdir, |m| eprintln!("{m}")) {
+    let lib = match library::Library::load(&libdir, &index_path(&data), |m| eprintln!("{m}")) {
         Ok(l) => Arc::new(l),
         Err(e) => {
-            eprintln!("{e}\nImport your exported sounds first: gta-radio --import /path/to/sfx");
+            eprintln!("{e}\nImport your exported sounds first (gta-radio --import /path/to/sfx),");
+            eprintln!("or point --library / GTA_RADIO_LIBRARY at your exported sfx folder.");
             std::process::exit(1);
         }
     };
@@ -209,9 +263,9 @@ fn main() {
         let idx = pick(&get("--station").unwrap_or("1".into()));
         let out = get("--out").unwrap_or("gta-radio.wav".into());
         let pcm = engine::render_offline(lib.clone(), idx, secs, settings.pairs_stereo, settings.ads);
-        let mut bytes = Vec::with_capacity(44 + pcm.len() * 2);
         let rate = lib.rate;
         let len = (pcm.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + pcm.len() * 2);
         bytes.extend(b"RIFF");
         bytes.extend((36 + len).to_le_bytes());
         bytes.extend(b"WAVEfmt ");
@@ -232,7 +286,10 @@ fn main() {
         return;
     }
 
-    // --headless
+    run_headless(lib, &settings);
+}
+
+fn run_headless(lib: Arc<library::Library>, settings: &Settings) {
     let radio = engine::Radio::new(lib.clone(), settings.pairs_stereo, settings.ads);
     let server = match stream::Server::start(radio, &settings.bind, settings.port) {
         Ok(s) => s,
@@ -241,14 +298,44 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("GTA V Radio: {} stations, streaming on:", lib.stations.len());
+    stream::log(format!(
+        "GTA V Radio: {} stations ({} Hz), ad breaks {}, listening on {}:{}",
+        lib.stations.len(),
+        lib.rate,
+        if settings.ads { "on" } else { "off" },
+        settings.bind,
+        settings.port
+    ));
     for u in server.base_urls() {
-        println!("  {u}/");
+        stream::log(format!("  {u}/"));
     }
-    println!("Ad breaks: {}", if settings.ads { "on" } else { "off" });
-    println!("Formats: {}", stream::formats().iter().map(|f| f.id).collect::<Vec<_>>().join(", "));
-    println!("Press Ctrl+C to stop.");
-    loop {
-        std::thread::park();
+    stream::log(format!("Formats: {}", stream::formats().iter().map(|f| f.id).collect::<Vec<_>>().join(", ")));
+
+    // Stop cleanly on Ctrl+C / SIGTERM (docker stop, systemctl stop).
+    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+    if let Err(e) = ctrlc::set_handler(move || {
+        let _ = tx.try_send(());
+    }) {
+        eprintln!("Could not install signal handler: {e}");
     }
+    let _ = rx.recv();
+    stream::log("Shutting down");
+    server.stop();
+}
+
+/// Exit code 0 if http://<bind or 127.0.0.1>:<port>/health answers "ok".
+fn healthcheck(s: &Settings) -> i32 {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let host = if s.bind == "0.0.0.0" || s.bind == "::" { "127.0.0.1".to_string() } else { s.bind.clone() };
+    let addr = format!("{host}:{}", s.port);
+    let Ok(sa) = addr.parse::<std::net::SocketAddr>() else { return 1 };
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(3)) else { return 1 };
+    let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+    if c.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n").is_err() {
+        return 1;
+    }
+    let mut buf = String::new();
+    let _ = c.read_to_string(&mut buf);
+    if buf.starts_with("HTTP/1.0 200") && buf.ends_with("ok\n") { 0 } else { 1 }
 }

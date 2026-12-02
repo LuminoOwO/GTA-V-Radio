@@ -469,6 +469,7 @@ pub struct Radio {
     pub listeners: Vec<Arc<AtomicUsize>>,
     pub pairs_stereo: bool,
     /// Global switch for ad/news breaks; can be flipped while running.
+    #[allow(dead_code)] // flipped live by the GUI
     pub ads: Arc<AtomicBool>,
     pub static_burst: Vec<f32>,
     shutdown: Arc<AtomicBool>,

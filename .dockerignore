@@ -1,0 +1,6 @@
+target/
+library/
+data/
+*.wav
+*.flac
+.git/
