@@ -128,7 +128,11 @@ impl Gui {
     }
 
     fn url(&self, base: &str, slug: &str) -> String {
-        format!("{base}/stream/{slug}/{}", self.s.format)
+        let name = self.lib.as_ref().and_then(|l| l.stations.iter().find(|s| s.slug == slug)).map(|s| s.name.clone()).unwrap_or_default();
+        match stream::find_format(&self.s.format) {
+            Some(f) => format!("{base}{}", stream::stream_path(slug, &name, &f)),
+            None => format!("{base}/stream/{slug}/{}", self.s.format),
+        }
     }
 }
 

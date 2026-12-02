@@ -37,6 +37,16 @@ pub struct Format {
 }
 
 impl Format {
+    pub fn ext(&self) -> &'static str {
+        match self.codec {
+            Codec::Flac => "flac",
+            Codec::Wav => "wav",
+            Codec::Mp3(_) => "mp3",
+            Codec::Ffmpeg { encoder: "libopus", .. } => "opus",
+            Codec::Ffmpeg { encoder: "libvorbis", .. } => "ogg",
+            Codec::Ffmpeg { .. } => "aac",
+        }
+    }
     fn icy(&self) -> bool {
         matches!(self.codec, Codec::Mp3(_)) || self.mime == "audio/aac"
     }
@@ -97,6 +107,19 @@ pub fn find_format(id: &str) -> Option<Format> {
     formats().iter().find(|f| f.id == id).copied()
 }
 
+/// Stream path ending in the station's name, so players show that instead of the format:
+/// /stream/radio-los-santos/mp3-128/Radio%20Los%20Santos.mp3
+pub fn stream_path(slug: &str, name: &str, f: &Format) -> String {
+    let enc: String = name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("/stream/{slug}/{}/{enc}.{}", f.id, f.ext())
+}
+
 // ----------------------------------------------------------------------------- encoders
 
 trait Encoder {
@@ -152,6 +175,41 @@ struct FlacEnc {
 
 const FLAC_BLOCK: usize = 4096;
 
+/// Appends a VORBIS_COMMENT block (TITLE, ALBUM) to a FLAC header that ends with STREAMINFO.
+fn flac_header_with_title(mut h: Vec<u8>, title: &str) -> Vec<u8> {
+    if h.len() < 8 || &h[..4] != b"fLaC" {
+        return h;
+    }
+    // walk the metadata blocks, clear the "last block" flag on the final one
+    let mut pos = 4;
+    loop {
+        if pos + 4 > h.len() {
+            return h;
+        }
+        let last = h[pos] & 0x80 != 0;
+        let len = u32::from_be_bytes([0, h[pos + 1], h[pos + 2], h[pos + 3]]) as usize;
+        if last {
+            h[pos] &= 0x7F;
+            break;
+        }
+        pos += 4 + len;
+    }
+    let mut body = Vec::new();
+    let vendor = b"gta-radio";
+    body.extend((vendor.len() as u32).to_le_bytes());
+    body.extend(vendor);
+    let comments = [format!("TITLE={title}"), "ALBUM=GTA V Radio".to_string()];
+    body.extend((comments.len() as u32).to_le_bytes());
+    for c in &comments {
+        body.extend((c.len() as u32).to_le_bytes());
+        body.extend(c.as_bytes());
+    }
+    h.push(0x80 | 4); // last block, type VORBIS_COMMENT
+    h.extend(&(body.len() as u32).to_be_bytes()[1..]);
+    h.extend(body);
+    h
+}
+
 fn flac_bytes<T: flacenc::component::BitRepr>(x: &T) -> Vec<u8> {
     let mut sink = flacenc::bitsink::MemSink::<u8>::new();
     x.write(&mut sink).expect("FLAC serialization");
@@ -159,12 +217,12 @@ fn flac_bytes<T: flacenc::component::BitRepr>(x: &T) -> Vec<u8> {
 }
 
 impl FlacEnc {
-    fn new(rate: u32) -> Result<Self, String> {
+    fn new(rate: u32, title: &str) -> Result<Self, String> {
         use flacenc::error::Verify;
         let cfg = flacenc::config::Encoder::default().into_verified().map_err(|e| format!("{e:?}"))?;
         let mut stream = flacenc::component::Stream::new(rate as usize, 2, 16).map_err(|e| format!("{e:?}"))?;
         stream.stream_info_mut().set_block_sizes(FLAC_BLOCK, FLAC_BLOCK).map_err(|e| format!("{e:?}"))?;
-        let header = flac_bytes(&stream);
+        let header = flac_header_with_title(flac_bytes(&stream), title);
         Ok(FlacEnc {
             cfg,
             info: stream.stream_info().clone(),
@@ -198,10 +256,33 @@ impl Encoder for FlacEnc {
 struct Mp3Enc {
     enc: mp3lame_encoder::Encoder,
     buf: Vec<i16>,
+    id3: Vec<u8>,
+}
+
+/// Minimal ID3v2.3 tag: TIT2 (title) + TALB (album), UTF-16 with BOM.
+fn id3_tag(title: &str) -> Vec<u8> {
+    let frame = |id: &[u8; 4], text: &str| {
+        let mut data = vec![1u8, 0xFF, 0xFE]; // encoding: UTF-16, little-endian BOM
+        for u in text.encode_utf16() {
+            data.extend(u.to_le_bytes());
+        }
+        let mut f = id.to_vec();
+        f.extend((data.len() as u32).to_be_bytes());
+        f.extend([0, 0]);
+        f.extend(data);
+        f
+    };
+    let mut frames = frame(b"TIT2", title);
+    frames.extend(frame(b"TALB", "GTA V Radio"));
+    let n = frames.len() as u32;
+    let mut t = b"ID3\x03\x00\x00".to_vec();
+    t.extend([(n >> 21) as u8 & 0x7F, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F]);
+    t.extend(frames);
+    t
 }
 
 impl Mp3Enc {
-    fn new(rate: u32, kbps: u32) -> Result<Self, String> {
+    fn new(rate: u32, kbps: u32, title: &str) -> Result<Self, String> {
         use mp3lame_encoder::{Bitrate::*, Builder, Quality};
         let br = match kbps {
             320 => Kbps320,
@@ -218,11 +299,14 @@ impl Mp3Enc {
         b.set_sample_rate(rate).map_err(|e| format!("{e:?}"))?;
         b.set_brate(br).map_err(|e| format!("{e:?}"))?;
         b.set_quality(Quality::NearBest).map_err(|e| format!("{e:?}"))?;
-        Ok(Mp3Enc { enc: b.build().map_err(|e| format!("{e:?}"))?, buf: Vec::new() })
+        Ok(Mp3Enc { enc: b.build().map_err(|e| format!("{e:?}"))?, buf: Vec::new(), id3: id3_tag(title) })
     }
 }
 
 impl Encoder for Mp3Enc {
+    fn header(&mut self) -> Vec<u8> {
+        self.id3.clone()
+    }
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), String> {
         self.buf.clear();
         self.buf.extend(pcm.iter().map(|&s| to_i16(s)));
@@ -241,13 +325,14 @@ struct FfEnc {
 }
 
 impl FfEnc {
-    fn new(rate: u32, encoder: &str, args: &[&str], fmt: &str, opus: bool) -> Result<Self, String> {
+    fn new(rate: u32, encoder: &str, args: &[&str], fmt: &str, opus: bool, title: &str) -> Result<Self, String> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i", "pipe:0"]);
         cmd.args(["-c:a", encoder]).args(args);
         if opus && rate != 48000 {
             cmd.args(["-ar", "48000"]); // Opus only runs at 48 kHz
         }
+        cmd.args(["-metadata", &format!("title={title}"), "-metadata", "album=GTA V Radio"]);
         cmd.args(["-flush_packets", "1", "-f", fmt, "pipe:1"]);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -288,12 +373,12 @@ impl Drop for FfEnc {
     }
 }
 
-fn make_encoder(f: &Format, rate: u32) -> Result<Box<dyn Encoder>, String> {
+fn make_encoder(f: &Format, rate: u32, title: &str) -> Result<Box<dyn Encoder>, String> {
     Ok(match f.codec {
         Codec::Wav => Box::new(WavEnc { rate }),
-        Codec::Flac => Box::new(FlacEnc::new(rate)?),
-        Codec::Mp3(k) => Box::new(Mp3Enc::new(rate, k)?),
-        Codec::Ffmpeg { encoder, args, fmt, opus } => Box::new(FfEnc::new(rate, encoder, args, fmt, opus)?),
+        Codec::Flac => Box::new(FlacEnc::new(rate, title)?),
+        Codec::Mp3(k) => Box::new(Mp3Enc::new(rate, k, title)?),
+        Codec::Ffmpeg { encoder, args, fmt, opus } => Box::new(FfEnc::new(rate, encoder, args, fmt, opus, title)?),
     })
 }
 
@@ -480,7 +565,7 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
                 .iter()
                 .map(|f| {
                     let sel = if f.id == "mp3-192" { " selected" } else { "" };
-                    format!("<option value=\"{}\"{sel}>{}</option>", f.id, esc(f.label))
+                    format!("<option value=\"{}\" data-ext=\"{}\"{sel}>{}</option>", f.id, f.ext(), esc(f.label))
                 })
                 .collect();
             let buttons: String = lib
@@ -514,7 +599,7 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
                     radio.listeners[i].load(Ordering::Relaxed)
                 );
                 for f in formats() {
-                    h += &format!("<a href=\"/stream/{}/{}\">{}</a> ", st.slug, f.id, f.id);
+                    h += &format!("<a href=\"{}\">{}</a> ", stream_path(&st.slug, &st.name, f), f.id);
                 }
                 h += "</td></tr>\n";
             }
@@ -554,11 +639,11 @@ fn handle(sock: TcpStream, radio: &Arc<Radio>, stop: &AtomicBool) -> std::io::Re
             };
             let mut m = String::from("#EXTM3U\n");
             for st in &lib.stations {
-                m += &format!("#EXTINF:-1,{}\nhttp://{host}/stream/{}/{}\n", st.name, st.slug, f.id);
+                m += &format!("#EXTINF:-1,{}\nhttp://{host}{}\n", st.name, stream_path(&st.slug, &st.name, &f));
             }
             respond(&sock, "200 OK", "audio/x-mpegurl", m.as_bytes(), head)
         }
-        ["stream", slug, fmt] => {
+        ["stream", slug, fmt] | ["stream", slug, fmt, _] => {
             let fid = fmt.split('.').next().unwrap_or(fmt);
             let (Some(idx), Some(f)) = (radio.station_index(slug), find_format(fid)) else {
                 return respond(&sock, "404 Not Found", "text/plain", b"unknown station or format\n", head);
@@ -605,6 +690,8 @@ fn stream_station(
     if let Codec::Mp3(k) = f.codec {
         hdr += &format!("icy-br: {k}\r\n");
     }
+    let safe: String = st.name.chars().filter(|c| *c != '"' && !c.is_control()).collect();
+    hdr += &format!("Content-Disposition: inline; filename=\"{safe}.{}\"\r\n", f.ext());
     if icy {
         hdr += &format!("icy-metaint: {METAINT}\r\n");
     }
@@ -616,7 +703,7 @@ fn stream_station(
     sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
 
     let rate = radio.rate();
-    let mut enc = make_encoder(&f, rate).map_err(std::io::Error::other)?;
+    let mut enc = make_encoder(&f, rate, &st.name).map_err(std::io::Error::other)?;
     let peer = sock.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
     let who = format!("{peer} {} [{}]", st.name, f.id);
     let now = radio.listeners[idx].fetch_add(1, Ordering::Relaxed) + 1;
@@ -683,7 +770,7 @@ mod tests {
     #[test]
     fn flac_roundtrip() {
         for (name, kind) in [("sine", 0), ("noise", 1), ("silence", 2), ("loud", 3)] {
-            let mut e = FlacEnc::new(32000).unwrap();
+            let mut e = FlacEnc::new(32000, "Test Station").unwrap();
             let mut out = e.header();
             let mut seed = 1u64;
             for blk in 0..80 {
